@@ -69,6 +69,42 @@ class TestPRManagement(unittest.TestCase):
 
     @patch("subprocess.run")
     @patch.object(linecook_module, "run")
+    def test_build_gh_issue_command_comment(
+        self, mock_run: MagicMock, mock_subprocess: MagicMock
+    ) -> None:
+        """Test building gh issue comment command."""
+        mock_run.return_value = "[]"
+        with patch.object(linecook_module.LineCook, "_initialize_remotes"):
+            with patch.object(linecook_module.LineCook, "_check_labels_exist"):
+                bot = linecook_module.LineCook(config=self.config, dry_run=True)
+
+        cmd = bot._build_gh_issue_command(
+            "comment", issue_number=12, body="Hello"
+        )
+        self.assertEqual(
+            cmd, ["gh", "issue", "comment", "12", "--body", "Hello"]
+        )
+
+    @patch("subprocess.run")
+    @patch.object(linecook_module, "run")
+    def test_add_comment_on_issue(
+        self, mock_run: MagicMock, mock_subprocess: MagicMock
+    ) -> None:
+        """Test add_comment on an issue runs gh issue comment."""
+        mock_run.return_value = "[]"
+        with patch.object(linecook_module.LineCook, "_initialize_remotes"):
+            with patch.object(linecook_module.LineCook, "_check_labels_exist"):
+                bot = linecook_module.LineCook(
+                    config=self.config, dry_run=False
+                )
+
+        bot.add_comment(12, "Hello", is_issue=True)
+        mock_run.assert_called_with(
+            ["gh", "issue", "comment", "12", "--body", "Hello"]
+        )
+
+    @patch("subprocess.run")
+    @patch.object(linecook_module, "run")
     def test_existing_sync_pr_found(
         self, mock_run: MagicMock, mock_subprocess: MagicMock
     ) -> None:

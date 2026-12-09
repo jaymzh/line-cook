@@ -136,6 +136,66 @@ class TestConfigValidation(unittest.TestCase):
         # Should not raise
         linecook._validate_config(config)
 
+    def test_validate_pending_cookbooks_valid(self) -> None:
+        """Test pending_cookbooks passes validation on any upstream."""
+        config = {
+            "upstream_overrides": {
+                "prefix": "fb",
+                "pending_cookbooks": {"fb_foo": 235},
+            },
+            "universe_upstreams": {
+                "test": {
+                    "prefix": "pd_",
+                    "repo_url": "test.git",
+                    "pending_cookbooks": {"pd_bar": 12, "pd_baz": 12},
+                }
+            },
+        }
+        # Should not raise; prefix is normalized before the name check
+        linecook._validate_config(config)
+
+    def test_validate_pending_cookbooks_not_mapping(self) -> None:
+        """Test pending_cookbooks must be a mapping."""
+        config = {
+            "upstream_overrides": {
+                "prefix": "fb",
+                "pending_cookbooks": [235],
+            },
+        }
+        with self.assertRaises(ValueError) as ctx:
+            linecook._validate_config(config)
+        self.assertIn("must be a mapping", str(ctx.exception))
+
+    def test_validate_pending_cookbooks_wrong_prefix(self) -> None:
+        """Test pending cookbook names must match the upstream prefix."""
+        config = {
+            "upstream_overrides": {"prefix": "fb"},
+            "universe_upstreams": {
+                "test": {
+                    "prefix": "pd",
+                    "repo_url": "test.git",
+                    "pending_cookbooks": {"fb_foo": 235},
+                }
+            },
+        }
+        with self.assertRaises(ValueError) as ctx:
+            linecook._validate_config(config)
+        self.assertIn("must start with 'pd_'", str(ctx.exception))
+        self.assertIn("universe_upstreams entry 'test'", str(ctx.exception))
+
+    def test_validate_pending_cookbooks_bad_pr_number(self) -> None:
+        """Test pending cookbook PR numbers must be positive integers."""
+        for bad in ["235", 0, -4, True, 1.5, None]:
+            config = {
+                "upstream_overrides": {
+                    "prefix": "fb",
+                    "pending_cookbooks": {"fb_foo": bad},
+                },
+            }
+            with self.assertRaises(ValueError, msg=repr(bad)) as ctx:
+                linecook._validate_config(config)
+            self.assertIn("positive integer", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -330,6 +330,68 @@ Supported commands:
 - `#bot rebase` - Rebase the PR onto the latest base branch
 ```
 
+## Pending Cookbooks
+
+Sometimes a new cookbook sits in an upstream PR for a long time before it is
+merged. You can use it in the meantime by listing it under
+`pending_cookbooks` for its upstream, mapping the cookbook name to the
+upstream PR number:
+
+```yaml
+upstream_overrides:
+  pending_cookbooks:
+    fb_foo: 235
+```
+
+For a universe upstream, put `pending_cookbooks` in that upstream's entry.
+
+This is only for **new cookbooks**. Fixes and features for existing cookbooks
+should be merged upstream rather than consumed from PRs, so they aren't
+supported.
+
+Adding the cookbook is a manual step: copy it into `cookbooks/` yourself. A
+`pending_cookbooks` entry for a cookbook that isn't in your repository is
+ignored.
+
+While the cookbook is pending:
+
+- It is left out of the regular sync, baseline detection, and the regular
+  local-changes check
+- Line Cook fetches the head of the upstream PR on each run, and if the
+  cookbook differs, opens (or updates) a PR that replaces the cookbook with
+  the PR's copy. Each pending cookbook gets its own PR, on the branch
+  `line-cook/pending/{cookbook}`
+- These PRs carry an `Upstream-PR: <number>@<sha>` trailer
+  (`{prefix}_Upstream-PR` for universe upstreams), recording what was synced.
+  Keep it when squash-merging
+- If the cookbook has been changed locally since it was last synced from the
+  PR, Line Cook files a "Local changes detected" issue instead of overwriting
+  it
+
+Once the cookbook exists on the upstream branch, it "graduates":
+
+- The regular sync PR syncs the cookbook to the upstream commit that added
+  it, with a normal `Upstream-Commit` trailer, and then applies later
+  upstream commits to it as usual. This replaces the whole cookbook with the
+  upstream copy, so the sync PR carries a warning naming the graduated
+  cookbooks: review that commit for local changes you want to keep
+- Line Cook closes the cookbook's pending PR, if one is open
+- Line Cook opens an issue asking you to remove the entry from
+  `pending_cookbooks`, and closes it once the entry is gone
+
+Graduation is detected from the upstream branch alone, so it works however
+the cookbook got there, even if the PR itself wasn't merged.
+
+If the upstream PR is closed without being merged, Line Cook stops syncing
+the cookbook and opens an issue asking you to update or remove the entry.
+The issue closes itself once the PR is reopened, the cookbook lands
+upstream, or the entry is removed. Checking the PR's state uses the GitHub
+API, so this only works for upstreams on GitHub; if the state can't be
+read, Line Cook logs a warning and keeps syncing.
+
+Both fork-based and branch-based upstream PRs work: Line Cook fetches the
+`refs/pull/<number>/head` ref GitHub publishes for every PR.
+
 ## PR Structure
 
 Sync PRs created by the bot have a specific structure:
@@ -380,6 +442,10 @@ The bot creates GitHub issues when it detects:
 
 1. **Sync conflicts**: When cherry-picking upstream commits fails
 1. **Local changes**: When cookbooks have been modified locally
+1. **Stale pending cookbooks**: When a cookbook in `pending_cookbooks` has
+   been merged upstream and the entry should be removed
+1. **Closed pending cookbook PRs**: When the upstream PR of a cookbook in
+   `pending_cookbooks` was closed without being merged
 
 Issues include:
 

@@ -130,7 +130,7 @@ renderer will display them as 1, 2, 3, etc.
 ### Main Components
 
 1. **Configuration System** (`load_config()`): Loads and validates
-   YAML configuration from `line-cook.yaml`
+   YAML configuration from `line-cook.yml`
 
 1. **LineCook Class**: Main bot logic with two primary modes:
    - Sync mode: Fetch upstream commits and create/update PRs
@@ -189,7 +189,18 @@ renderer will display them as 1, 2, 3, etc.
 
 1. **Trailer Tracking**: Git commit trailers track upstream commits:
    - Primary upstream: `Upstream-Commit: <sha>`
-   - Other upstreams: `{prefix}Upstream-Commit: <sha>`
+   - Other upstreams: `{prefix}_Upstream-Commit: <sha>`
+   - Pending cookbooks: `Upstream-PR: <pr>@<sha>` (or
+     `{prefix}_Upstream-PR`). These never move the sync pointer.
+
+1. **Pending Cookbooks**: New cookbooks still in an unmerged upstream PR
+   (`pending_cookbooks` in an upstream's config). Until they appear on
+   the upstream branch, `list_local_cookbooks()` leaves them out (via
+   `held_pending_cookbooks()`), so all regular sync logic skips them;
+   `process_pending_cookbooks()` syncs them from the PR head instead.
+   Once they land upstream, `_process_commits_for_sync()` snapshots
+   them at the first upstream commit that touches them
+   (`graduating_pending_cookbooks()`).
 
 1. **Error Handling**: Command failures raise `RuntimeError`, logging
    stderr for debugging
@@ -199,12 +210,13 @@ renderer will display them as 1, 2, 3, etc.
 ```text
 line-cook/
 ├── bin/
-│   └── line-cook.py          # Main bot implementation (2876 lines)
+│   └── line-cook.py          # Main bot implementation
 ├── examples/
 │   ├── line-cook.yml         # Configuration example
 │   └── workflows/
 │       ├── line-cook-sync.yml      # Sync workflow
 │       └── line-cook-commands.yml  # Command workflow
+├── tests/                    # Unit tests (pytest)
 ├── requirements.txt          # Python dependencies
 ├── README.md                 # User documentation
 ├── AGENTS.md                 # This file
@@ -215,7 +227,7 @@ line-cook/
 
 ### Making Changes
 
-1. **Read Context First**: The bot is a single 2876-line Python file.
+1. **Read Context First**: The bot is a single, large Python file.
    Read relevant sections before making changes.
 
 1. **Test Locally**: Use dry-run mode to test changes:
@@ -243,10 +255,15 @@ line-cook/
 When implementing new features:
 
 1. Add tests to the appropriate file in `tests/` directory:
+   - `test_baseline.py`: Baseline detection, onboarding, fix-up PRs
+   - `test_cherry_pick.py`: Cherry-picking and local cookbook listing
    - `test_commands.py`: Command parsing and handling
    - `test_config.py`: Configuration loading and validation
+   - `test_conflict_handling.py`: Conflict detection and issues
    - `test_git_utils.py`: Git utility functions
+   - `test_pending_cookbooks.py`: Cookbooks synced from upstream PRs
    - `test_pr_management.py`: PR and issue operations
+   - `test_sync_orchestration.py`: Sync flow and pointer management
    - `test_upstream.py`: Upstream detection and management
 1. Create a new test file if functionality doesn't fit existing
    categories
@@ -303,11 +320,17 @@ pytest tests/
 1. **Configuration Validation**:
 
    ```bash
-   ./bin/line-cook.py --dry-run sync
+   ./bin/line-cook.py --dry-run
    ```
 
-1. **Command Parsing**:
-   Test with various PR comment scenarios
+1. **Command Parsing**: Run a command against a PR without a
+   comment event:
+
+   ```bash
+   ./bin/line-cook.py --dry-run --command rebase --pr 123
+   ```
+
+   Also test with various PR comment scenarios
 
 1. **Multi-Upstream**:
    Test with multiple upstreams configured
@@ -355,6 +378,9 @@ overrides:
 - `bot_command_prefix`: Command prefix in PR comments
 - `upstream_overrides`: Override primary upstream settings
 - `universe_upstreams`: Additional upstream repositories
+- `pending_cookbooks` (per upstream, in `upstream_overrides` or a
+  `universe_upstreams` entry): map of new cookbook name to the upstream
+  PR number it lives in until merged
 
 **Command-Line Options:**
 
@@ -364,6 +390,8 @@ overrides:
 - `--dry-run`: Don't push branches, PRs, or file issues
 - `--force-bootstrapping`: Ignore current upstream pointer
 - `--fix-missing-baselines`: Fix cookbooks without baselines
+- `--command`, `--pr`: Run a bot command (e.g. `rebase`) on a PR
+- `-l`, `--log-level`: Logging level (default: info)
 
 **Environment Variables:**
 
