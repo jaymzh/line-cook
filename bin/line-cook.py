@@ -21,7 +21,7 @@ import subprocess
 import re
 import json
 import logging
-from typing import List, Optional, Tuple, Dict, Union, cast, Any
+from typing import List, Optional, Tuple, Dict, Set, Union, cast, Any
 from pathlib import Path
 import argparse
 import yaml
@@ -100,6 +100,9 @@ def _validate_config(config: Dict) -> None:
         normalized = primary["prefix"].rstrip("_")
         primary["prefix"] = normalized
         prefixes.append(normalized)
+    _validate_pending_cookbooks(
+        "upstream_overrides", primary, primary.get("prefix", "fb")
+    )
 
     # Add universe upstream prefixes
     universe = config.get("universe_upstreams", {})
@@ -121,6 +124,11 @@ def _validate_config(config: Dict) -> None:
             normalized = upstream_config["prefix"].rstrip("_")
             upstream_config["prefix"] = normalized
             prefixes.append(normalized)
+            _validate_pending_cookbooks(
+                f"universe_upstreams entry '{name}'",
+                upstream_config,
+                normalized,
+            )
 
     # Check for duplicate prefixes
     if len(prefixes) != len(set(prefixes)):
@@ -129,6 +137,50 @@ def _validate_config(config: Dict) -> None:
             f"Duplicate upstream prefixes detected: {list(set(duplicates))}. "
             f"Each upstream must have a unique prefix."
         )
+
+
+def _validate_pending_cookbooks(
+    where: str, upstream_config: Dict, prefix: str
+) -> None:
+    """
+    Validate the optional pending_cookbooks mapping of an upstream.
+
+    pending_cookbooks maps a cookbook name to the number of the upstream
+    PR that adds it, e.g. {"fb_foo": 235}.
+
+    Args:
+        where: Human-readable location of the upstream config, for errors
+        upstream_config: Upstream configuration dict from the config file
+        prefix: Normalized prefix of the upstream (no trailing underscore)
+
+    Raises:
+        ValueError: If the mapping is malformed
+    """
+    pending = upstream_config.get("pending_cookbooks")
+    if pending is None:
+        return
+    if not isinstance(pending, dict):
+        raise ValueError(
+            f"Invalid pending_cookbooks in {where}: must be a mapping of "
+            f"cookbook name to upstream PR number"
+        )
+    for cookbook, pr_number in pending.items():
+        if not isinstance(cookbook, str) or not cookbook.startswith(
+            f"{prefix}_"
+        ):
+            raise ValueError(
+                f"Invalid pending_cookbooks entry '{cookbook}' in {where}: "
+                f"cookbook name must start with '{prefix}_'"
+            )
+        if (
+            isinstance(pr_number, bool)
+            or not isinstance(pr_number, int)
+            or pr_number <= 0
+        ):
+            raise ValueError(
+                f"Invalid pending_cookbooks entry '{cookbook}' in {where}: "
+                f"PR number must be a positive integer, got '{pr_number}'"
+            )
 
 
 def run(cmd: List[str], check: bool = True) -> str:
@@ -235,6 +287,10 @@ class LineCook:
             "ignore_cookbooks": primary_ignore,
             "is_primary": True,
             "trailer_key": "Upstream-Commit",
+            "pending_trailer_key": "Upstream-PR",
+            "pending_cookbooks": dict(
+                primary_config.get("pending_cookbooks") or {}
+            ),
         }
 
         # Universe upstreams
@@ -259,6 +315,10 @@ class LineCook:
                 "ignore_cookbooks": ignore,
                 "is_primary": False,
                 "trailer_key": trailer_key,
+                "pending_trailer_key": f"{prefix}_Upstream-PR",
+                "pending_cookbooks": dict(
+                    upstream_config.get("pending_cookbooks") or {}
+                ),
             }
 
         self.logger.debug(
@@ -675,7 +735,10 @@ class LineCook:
         return git("log", "-1", "--pretty=%s", commit)
 
     def pr_title_and_description_from_commits(
-        self, commits: List[str], trailer_key: str = "Upstream-Commit"
+        self,
+        commits: List[str],
+        trailer_key: str = "Upstream-Commit",
+        graduated: Optional[List[str]] = None,
     ) -> Tuple[str, str]:
         """
         Build a PR title and description from a list of upstream commits.
@@ -683,6 +746,8 @@ class LineCook:
         Args:
             commits: List of upstream commit SHAs
             trailer_key: Trailer key to use in commit entries
+            graduated: Pending cookbooks this PR graduates, which get a
+                warning because they are replaced wholesale
 
         Returns:
             Tuple of (title, body)
@@ -703,6 +768,15 @@ class LineCook:
         body += " comment in this PR with commands see below. Also, this"
         body += " description is build for squash-merge, make sure you keep"
         body += f" all the `{trailer_key}` trailers in tact.\n\n"
+        if graduated:
+            names = ", ".join(f"`{cb}`" for cb in graduated)
+            body += (
+                f"> [!WARNING]\n"
+                f"> This PR graduates {names} from `pending_cookbooks`: "
+                "the cookbook has landed upstream, so it is replaced "
+                "entirely with the upstream copy. Any local changes to it "
+                "are lost; check the graduation commit before merging.\n\n"
+            )
         body += "\n".join(commit_entries)
         body += "\n\nCommands:\n```\t" + "\n\t".join(cmds) + "\n```\n"
         body += f"\n{self.TAIL}\n"
@@ -718,7 +792,7 @@ class LineCook:
         Build a gh pr command with common options.
 
         Args:
-            action: "create", "edit", "list", "view", "comment"
+            action: "create", "edit", "list", "view", "comment", "close"
             title: PR title (for create/edit)
             body: PR body (for create/edit) or comment body (for comment)
             **kwargs: Additional options depending on action:
@@ -727,6 +801,7 @@ class LineCook:
                 - For "list": base, state, json_fields
                 - For "view": pr_number, json_fields
                 - For "comment": pr_number
+                - For "close": pr_number (body becomes the closing comment)
 
         Returns:
             Command list ready for run()
@@ -775,6 +850,11 @@ class LineCook:
             cmd.append(str(kwargs["pr_number"]))
             cmd.extend(["--body", body])
 
+        elif action == "close":
+            cmd.append(str(kwargs["pr_number"]))
+            if body:
+                cmd.extend(["--comment", body])
+
         return cmd
 
     def _build_gh_issue_command(self, action: str, **kwargs) -> List[str]:
@@ -816,7 +896,7 @@ class LineCook:
         elif action == "close":
             cmd.append(str(kwargs["issue_number"]))
         elif action == "comment":
-            cmd.extend(["comment", str(kwargs["issue_number"])])
+            cmd.append(str(kwargs["issue_number"]))
             cmd.extend(["--body", kwargs["body"]])
 
         return cmd
@@ -838,14 +918,9 @@ class LineCook:
         if not self.dry_run:
             self.logger.info(f"Adding comment to {entity_type} #{pr_number}")
             if is_issue:
-                cmd = [
-                    "gh",
-                    "issue",
-                    "comment",
-                    str(pr_number),
-                    "--body",
-                    body,
-                ]
+                cmd = self._build_gh_issue_command(
+                    "comment", issue_number=pr_number, body=body
+                )
             else:
                 cmd = self._build_gh_pr_command(
                     "comment", body=body, pr_number=pr_number
@@ -861,6 +936,7 @@ class LineCook:
         pr_number: int,
         commits: List[str],
         trailer_key: str = "Upstream-Commit",
+        graduated: Optional[List[str]] = None,
     ) -> None:
         """
         Update an existing PR's title and body with new commit list.
@@ -869,12 +945,13 @@ class LineCook:
             pr_number: PR number
             commits: List of upstream commit SHAs
             trailer_key: Trailer key to use in commit entries
+            graduated: Pending cookbooks this PR graduates
         """
         self.logger.debug(
             f"Updating PR #{pr_number} with {len(commits)} commits"
         )
         title, body = self.pr_title_and_description_from_commits(
-            commits, trailer_key
+            commits, trailer_key, graduated
         )
         if not self.dry_run:
             self.logger.info(f"Updating PR #{pr_number} title and body")
@@ -1220,6 +1297,7 @@ class LineCook:
         branch: str,
         commits: List[str],
         trailer_key: str,
+        graduated: Optional[List[str]] = None,
     ) -> Optional[int]:
         """
         Create a new PR for syncing upstream commits.
@@ -1228,6 +1306,7 @@ class LineCook:
             branch: Branch name
             commits: List of upstream commit SHAs
             trailer_key: Trailer key to use in commit entries
+            graduated: Pending cookbooks this PR graduates
 
         Returns:
             PR number or None if dry-run
@@ -1236,7 +1315,7 @@ class LineCook:
             f"Creating PR for branch {branch} with {len(commits)} commits"
         )
         title, body = self.pr_title_and_description_from_commits(
-            commits, trailer_key
+            commits, trailer_key, graduated
         )
         if not self.dry_run:
             cmd = self._build_gh_pr_command(
@@ -1989,7 +2068,8 @@ Merge this PR to enable automated upstream syncing.
         """
         List cookbooks that exist in the current HEAD/branch. Uses git to check
         what's actually committed, not filesystem (which may have conflict
-        files). Filters by upstream prefix and ignore_cookbooks config.
+        files). Filters by upstream prefix and ignore_cookbooks config, and
+        leaves out cookbooks still pending on an upstream PR.
 
         Args:
             upstream_config: Upstream configuration dict.
@@ -2000,7 +2080,10 @@ Merge this PR to enable automated upstream syncing.
         self.logger.debug("Listing local cookbooks from git")
 
         prefix = upstream_config["prefix"]
-        ignore_cookbooks = upstream_config.get("ignore_cookbooks", [])
+        # Cookbooks still pending on an upstream PR are synced separately,
+        # so treat them like ignored cookbooks here.
+        ignore_cookbooks = set(upstream_config.get("ignore_cookbooks", []))
+        ignore_cookbooks |= self.held_pending_cookbooks(upstream_config)
 
         # Use git ls-tree to see what's actually in the current branch
         # This avoids being confused by temporary conflict files
@@ -2164,6 +2247,37 @@ Merge this PR to enable automated upstream syncing.
 
         return missing
 
+    def _replace_cookbook_tree(self, cookbook: str, rev: str) -> bool:
+        """
+        Replace a cookbook in the index and work tree with its contents at
+        the given revision, so files that don't exist at rev are removed.
+        Nothing is committed.
+
+        Args:
+            cookbook: Cookbook name
+            rev: Commit SHA or ref to take the cookbook from
+
+        Returns:
+            True if this staged any changes, False otherwise
+
+        Raises:
+            RuntimeError: If the cookbook can't be checked out from rev
+        """
+        cookbook_path = f"cookbooks/{cookbook}"
+        self.logger.debug(f"Removing existing {cookbook}")
+        ok, _, _ = try_git("rm", "-rf", cookbook_path)
+        if not ok:
+            self.logger.debug(f"No existing {cookbook} to remove")
+
+        self.logger.debug(f"Extracting {cookbook} from {rev[:8]}")
+        git("checkout", rev, "--", cookbook_path)
+
+        # Stage all changes (additions, modifications, deletions)
+        git("add", cookbook_path)
+
+        ok, _, _ = try_git("diff", "--cached", "--quiet")
+        return not ok
+
     def sync_cookbook_to_baseline(
         self, cookbook: str, baseline: str, upstream_config: Dict
     ) -> bool:
@@ -2193,27 +2307,13 @@ Merge this PR to enable automated upstream syncing.
             )
             return False
 
-        # Remove existing cookbook to handle deletions properly
-        cookbook_path = f"cookbooks/{cookbook}"
-        self.logger.debug(f"Removing existing {cookbook}")
-        ok, _, _ = try_git("rm", "-rf", cookbook_path)
-        if not ok:
-            self.logger.debug(f"No existing {cookbook} to remove")
-
-        # Extract cookbook from upstream at baseline
-        self.logger.debug(f"Extracting {cookbook} from {baseline[:8]}")
         try:
-            git("checkout", baseline, "--", cookbook_path)
+            changed = self._replace_cookbook_tree(cookbook, baseline)
         except RuntimeError as e:
             self.logger.error(f"Failed to checkout {cookbook}: {e}")
             return False
 
-        # Stage all changes (additions, modifications, deletions)
-        git("add", cookbook_path)
-
-        # Check if there are changes to commit
-        ok, _, _ = try_git("diff", "--cached", "--quiet")
-        if ok:
+        if not changed:
             self.logger.info(f"No changes needed for {cookbook}")
             return True
 
@@ -2406,6 +2506,684 @@ Merge this PR to enable automated upstream syncing.
             self.logger.info(f"[dry-run] {action} fix-up branch {branch}")
             return None
 
+    # ---------------------------
+    # PENDING COOKBOOKS
+    # ---------------------------
+    #
+    # A pending cookbook is a new cookbook that only exists in an
+    # unmerged upstream PR. While it is pending it is left out of normal
+    # sync and instead snapshotted from the PR head into its own PR. Once
+    # it shows up on the upstream branch it "graduates": the normal sync
+    # snapshots it to upstream, and from then on it is an ordinary
+    # cookbook.
+
+    STALE_PENDING_TITLE = "Remove stale pending_cookbooks entry for"
+    CLOSED_PENDING_TITLE = "Upstream PR closed for pending cookbook"
+
+    def _cookbook_exists_at(self, rev: str, cookbook: str) -> bool:
+        """
+        Check whether a cookbook exists at a git revision.
+
+        Args:
+            rev: Commit SHA or ref
+            cookbook: Cookbook name
+
+        Returns:
+            True if cookbooks/<cookbook> exists at rev
+        """
+        ok, _, _ = try_git("cat-file", "-e", f"{rev}:cookbooks/{cookbook}")
+        return ok
+
+    def _upstream_ref(self, upstream_config: Dict) -> str:
+        """
+        Get the remote-tracking ref for an upstream's branch.
+
+        Args:
+            upstream_config: Upstream configuration dict
+
+        Returns:
+            Ref such as "fb_upstream/main"
+        """
+        return f"{upstream_config['remote']}/{upstream_config['branch']}"
+
+    def held_pending_cookbooks(self, upstream_config: Dict) -> Set[str]:
+        """
+        Get the pending cookbooks that are not yet on the upstream branch.
+        These are left out of normal sync.
+
+        Args:
+            upstream_config: Upstream configuration dict
+
+        Returns:
+            Set of cookbook names
+        """
+        pending = upstream_config.get("pending_cookbooks") or {}
+        if not pending:
+            return set()
+        upstream_ref = self._upstream_ref(upstream_config)
+        return {
+            cb
+            for cb in pending
+            if not self._cookbook_exists_at(upstream_ref, cb)
+        }
+
+    def graduating_pending_cookbooks(
+        self, upstream_config: Dict, pointer: str
+    ) -> Set[str]:
+        """
+        Get the pending cookbooks that were added on the upstream branch
+        after the current pointer. The normal sync snapshots each of them
+        to upstream at the first commit that touches it.
+
+        Cookbooks that aren't local are skipped: adding a cookbook is
+        always a manual step.
+
+        Args:
+            upstream_config: Upstream configuration dict
+            pointer: Current upstream pointer
+
+        Returns:
+            Set of cookbook names
+        """
+        pending = upstream_config.get("pending_cookbooks") or {}
+        upstream_ref = self._upstream_ref(upstream_config)
+        return {
+            cb
+            for cb in pending
+            if self._cookbook_exists_at(self.base_branch, cb)
+            and self._cookbook_exists_at(upstream_ref, cb)
+            and not self._cookbook_exists_at(pointer, cb)
+        }
+
+    def _graduate_cookbook(
+        self, cookbook: str, commit: str, upstream_config: Dict
+    ) -> bool:
+        """
+        Snapshot a graduating pending cookbook to an upstream commit, with
+        the normal upstream trailer, on the current branch.
+
+        Args:
+            cookbook: Cookbook name
+            commit: Upstream commit SHA to take the cookbook from
+            upstream_config: Upstream configuration dict
+
+        Returns:
+            True if a commit was made, False if there was nothing to change
+        """
+        pr_number = upstream_config["pending_cookbooks"][cookbook]
+        trailer_key = upstream_config["trailer_key"]
+        self.logger.info(
+            f"Graduating pending cookbook {cookbook} at {commit[:8]}"
+        )
+        if not self._replace_cookbook_tree(cookbook, commit):
+            self.logger.info(
+                f"{cookbook} already matches upstream at {commit[:8]}"
+            )
+            return False
+
+        msg = f"""Graduate {cookbook} from upstream PR {pr_number}
+
+{cookbook} was synced from an unmerged upstream PR and has now landed
+upstream. This syncs it to upstream; after this it is synced like any
+other cookbook.
+
+{trailer_key}: {commit}
+"""
+        git("commit", "-sm", msg)
+        return True
+
+    def _github_repo(self, upstream_config: Dict) -> Optional[str]:
+        """
+        Get the "owner/name" of an upstream hosted on GitHub.
+
+        Args:
+            upstream_config: Upstream configuration dict
+
+        Returns:
+            "owner/name", or None if the upstream isn't on GitHub
+        """
+        match = re.search(
+            r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/*$",
+            upstream_config["repo_url"],
+        )
+        if not match:
+            return None
+        return f"{match.group(1)}/{match.group(2)}"
+
+    def _upstream_pr_url(
+        self, upstream_config: Dict, pr_number: int
+    ) -> Optional[str]:
+        """
+        Build the web URL of an upstream PR, if the upstream is on GitHub.
+
+        Args:
+            upstream_config: Upstream configuration dict
+            pr_number: Upstream PR number
+
+        Returns:
+            URL string or None if the upstream isn't a GitHub repo
+        """
+        repo = self._github_repo(upstream_config)
+        if not repo:
+            return None
+        return f"https://github.com/{repo}/pull/{pr_number}"
+
+    def upstream_pr_state(
+        self, pr_number: int, upstream_config: Dict
+    ) -> Optional[str]:
+        """
+        Ask GitHub for the state of an upstream PR. Git alone can't tell
+        an open PR from one closed without merging.
+
+        Args:
+            pr_number: Upstream PR number
+            upstream_config: Upstream configuration dict
+
+        Returns:
+            "OPEN", "CLOSED" or "MERGED", or None if it couldn't be found
+            out (the upstream isn't on GitHub, or the API call failed)
+        """
+        repo = self._github_repo(upstream_config)
+        if not repo:
+            self.logger.debug(
+                f"{upstream_config['prefix']} upstream isn't on GitHub, "
+                f"can't check the state of PR {pr_number}"
+            )
+            return None
+        try:
+            output = run(
+                [
+                    "gh",
+                    "pr",
+                    "view",
+                    str(pr_number),
+                    "--repo",
+                    repo,
+                    "--json",
+                    "state",
+                ]
+            )
+            return json.loads(output)["state"]
+        except (RuntimeError, json.JSONDecodeError, KeyError) as e:
+            self.logger.warning(
+                f"Could not get the state of {repo} PR {pr_number}: {e}"
+            )
+            return None
+
+    def _upstream_pr_desc(self, upstream_config: Dict, pr_number: int) -> str:
+        """
+        Describe an upstream PR for PR and issue bodies. Uses a full URL
+        because a bare "#N" would link to this repository's PR instead.
+
+        Args:
+            upstream_config: Upstream configuration dict
+            pr_number: Upstream PR number
+
+        Returns:
+            Markdown text
+        """
+        url = self._upstream_pr_url(upstream_config, pr_number)
+        if url:
+            return f"upstream PR [{pr_number}]({url})"
+        return f"upstream PR {pr_number}"
+
+    def fetch_upstream_pr(
+        self, pr_number: int, upstream_config: Dict
+    ) -> Optional[str]:
+        """
+        Fetch the head of an upstream PR.
+
+        Args:
+            pr_number: Upstream PR number
+            upstream_config: Upstream configuration dict
+
+        Returns:
+            Head commit SHA, or None if it couldn't be fetched
+        """
+        remote = upstream_config["remote"]
+        # Kept out of refs/remotes so it can't clash with upstream branches
+        local_ref = f"refs/line-cook/{remote}/pr/{pr_number}"
+        self.logger.info(f"Fetching PR {pr_number} from {remote}")
+        ok, _, stderr = try_git(
+            "fetch", remote, f"+refs/pull/{pr_number}/head:{local_ref}"
+        )
+        if not ok:
+            self.logger.warning(
+                f"Could not fetch PR {pr_number} from {remote}: "
+                f"{stderr.strip()}"
+            )
+            return None
+        return git("rev-parse", local_ref)
+
+    def last_pending_sync(
+        self, cookbook: str, upstream_config: Dict
+    ) -> Optional[str]:
+        """
+        Find the upstream PR commit a pending cookbook was last synced to,
+        from the pending trailer on the base branch.
+
+        Args:
+            cookbook: Cookbook name
+            upstream_config: Upstream configuration dict
+
+        Returns:
+            Upstream PR head SHA, or None if it was never synced
+        """
+        key = upstream_config["pending_trailer_key"]
+        log = git(
+            "log",
+            self.base_branch,
+            f"--grep=^\\s*\\*\\?\\s*{key}:",
+            "-n",
+            "1",
+            "--pretty=format:%B",
+            "--",
+            f"cookbooks/{cookbook}",
+        )
+        match = re.search(
+            rf"(?:^|\s){re.escape(key)}:\s*\d+@([0-9a-f]{{40}})", log
+        )
+        return match.group(1) if match else None
+
+    def _pending_branch(self, cookbook: str) -> str:
+        """
+        Get the branch name used for a pending cookbook's PR. It is kept
+        outside "{pr_branch_prefix}/{prefix}_" so it is never mistaken
+        for a sync PR.
+
+        Args:
+            cookbook: Cookbook name
+
+        Returns:
+            Branch name
+        """
+        return f"{self.pr_branch_prefix}/pending/{cookbook}"
+
+    def existing_pending_pr(self, cookbook: str) -> Optional[Dict]:
+        """
+        Find the open PR for a pending cookbook.
+
+        Args:
+            cookbook: Cookbook name
+
+        Returns:
+            PR dict or None
+        """
+        branch = self._pending_branch(cookbook)
+        cmd = self._build_gh_pr_command(
+            "list",
+            base=self.base_branch,
+            state="open",
+            json_fields="number,headRefName",
+        )
+        for pr in json.loads(run(cmd)):
+            if pr["headRefName"] == branch:
+                return pr
+        return None
+
+    def sync_pending_cookbook(
+        self, cookbook: str, pr_number: int, upstream_config: Dict
+    ) -> None:
+        """
+        Create or update the PR that syncs a pending cookbook to the head
+        of its upstream PR. Leaves the base branch checked out.
+
+        Args:
+            cookbook: Cookbook name
+            pr_number: Upstream PR number
+            upstream_config: Upstream configuration dict
+        """
+        head = self.fetch_upstream_pr(pr_number, upstream_config)
+        if not head:
+            return
+        if not self._cookbook_exists_at(head, cookbook):
+            self.logger.warning(
+                f"Upstream PR {pr_number} does not contain {cookbook}, "
+                f"check pending_cookbooks"
+            )
+            return
+
+        path = f"cookbooks/{cookbook}"
+        same, _, _ = try_git(
+            "diff", "--quiet", self.base_branch, head, "--", path
+        )
+        if same:
+            self.logger.info(
+                f"{cookbook} is up to date with upstream PR {pr_number}"
+            )
+            return
+
+        last = self.last_pending_sync(cookbook, upstream_config)
+        if last and self._cookbook_exists_at(last, cookbook):
+            unchanged, _, _ = try_git(
+                "diff", "--quiet", last, self.base_branch, "--", path
+            )
+            if not unchanged:
+                self.logger.warning(
+                    f"{cookbook} has local changes since it was synced "
+                    f"from {last[:8]}; not updating it"
+                )
+                self.create_or_update_issue_for_local_changes(
+                    [cookbook], commit=head, dry_run=self.dry_run
+                )
+                return
+
+        branch = self._pending_branch(cookbook)
+        pending_key = upstream_config["pending_trailer_key"]
+        pr_desc = self._upstream_pr_desc(upstream_config, pr_number)
+        trailer = f"{pending_key}: {pr_number}@{head}"
+
+        git("checkout", "-B", branch, self.base_branch)
+        try:
+            self._replace_cookbook_tree(cookbook, head)
+            msg = f"""Sync pending {cookbook} from upstream PR {pr_number}
+
+{cookbook} is not merged upstream yet. This syncs it to the head of
+the upstream PR.
+
+{trailer}
+"""
+            git("commit", "-sm", msg)
+        finally:
+            git("checkout", "-f", self.base_branch)
+
+        title = f"Sync pending {cookbook} from upstream PR {pr_number}"
+        body = (
+            f"`{cookbook}` has not been merged upstream yet. This syncs it "
+            f"to the head of {pr_desc} (`{head[:8]}`).\n\n"
+            "Once the cookbook lands upstream, the regular sync PR will "
+            "take it over.\n\n"
+            "This description is built for squash-merge: keep the trailer "
+            "below intact.\n\n"
+            f"{trailer}\n\n"
+            f"{self.TAIL}\n"
+        )
+
+        existing = self.existing_pending_pr(cookbook)
+        if self.dry_run:
+            action = "update PR" if existing else "create PR"
+            self.logger.info(f"[dry-run] Would push {branch} and {action}")
+            return
+
+        git("push", "-f", self.target_remote, branch)
+        if existing:
+            self.logger.info(
+                f"Updating pending PR #{existing['number']} for {cookbook}"
+            )
+            run(
+                self._build_gh_pr_command(
+                    "edit", title, body, pr_number=existing["number"]
+                )
+            )
+        else:
+            self.logger.info(f"Creating pending PR for {cookbook}")
+            run(
+                self._build_gh_pr_command(
+                    "create", title, body, branch=branch, base=self.base_branch
+                )
+            )
+
+    def _close_pending_pr(self, cookbook: str, upstream_config: Dict) -> None:
+        """
+        Close the open PR for a pending cookbook that has graduated.
+
+        Args:
+            cookbook: Cookbook name
+            upstream_config: Upstream configuration dict
+        """
+        existing = self.existing_pending_pr(cookbook)
+        if not existing:
+            return
+        number = existing["number"]
+        if self.dry_run:
+            self.logger.info(f"[dry-run] Would close pending PR #{number}")
+            return
+        self.logger.info(f"Closing pending PR #{number} for {cookbook}")
+        comment = (
+            f"`{cookbook}` has landed upstream, so the regular sync PR "
+            "now handles it. Closing this PR."
+        )
+        run(self._build_gh_pr_command("close", body=comment, pr_number=number))
+
+    def _open_pending_issues(self, title_prefix: str) -> Dict[str, int]:
+        """
+        List open pending-cookbook issues of one kind, by title prefix.
+
+        Args:
+            title_prefix: Title prefix, e.g. STALE_PENDING_TITLE
+
+        Returns:
+            Dict mapping cookbook name to issue number
+        """
+        cmd = self._build_gh_issue_command(
+            "list",
+            state="open",
+            json_fields="number,title",
+            search=f"{title_prefix} in:title",
+        )
+        issues = {}
+        pattern = rf"^{re.escape(title_prefix)} (\S+)$"
+        for issue in json.loads(run(cmd)):
+            match = re.match(pattern, issue["title"])
+            if match:
+                issues[match.group(1)] = issue["number"]
+        return issues
+
+    def _safe_open_pending_issues(self, title_prefix: str) -> Dict[str, int]:
+        """
+        Like _open_pending_issues(), but returns an empty dict on error.
+
+        Args:
+            title_prefix: Title prefix, e.g. STALE_PENDING_TITLE
+
+        Returns:
+            Dict mapping cookbook name to issue number
+        """
+        try:
+            return self._open_pending_issues(title_prefix)
+        except (RuntimeError, json.JSONDecodeError) as e:
+            self.logger.warning(f"Could not list '{title_prefix}' issues: {e}")
+            return {}
+
+    def _file_pending_issue(
+        self,
+        title_prefix: str,
+        cookbook: str,
+        body: str,
+        open_issues: Dict[str, int],
+    ) -> None:
+        """
+        Open a pending-cookbook issue, unless one is already open.
+
+        Args:
+            title_prefix: Title prefix; the cookbook name is appended
+            cookbook: Cookbook name
+            body: Issue body, without the Line Cook tail
+            open_issues: Result of _open_pending_issues(title_prefix)
+        """
+        if cookbook in open_issues:
+            self.logger.debug(
+                f"Issue #{open_issues[cookbook]} already open for {cookbook}"
+            )
+            return
+        title = f"{title_prefix} {cookbook}"
+        if self.dry_run:
+            self.logger.info(f"[dry-run] Would create issue: {title}")
+            return
+        self.logger.info(f"Creating issue: {title}")
+        run(
+            self._build_gh_issue_command(
+                "create", title=title, body=f"{body}\n\n{self.TAIL}\n"
+            )
+        )
+
+    def _close_pending_issue(self, number: int, comment: str) -> None:
+        """
+        Comment on and close a pending-cookbook issue.
+
+        Args:
+            number: Issue number
+            comment: Closing comment
+        """
+        if self.dry_run:
+            self.logger.info(f"[dry-run] Would close issue #{number}")
+            return
+        self.logger.info(f"Closing issue #{number}")
+        self.add_comment(number, comment, is_issue=True)
+        run(self._build_gh_issue_command("close", issue_number=number))
+
+    def _file_stale_pending_issue(
+        self,
+        cookbook: str,
+        upstream_config: Dict,
+        open_issues: Dict[str, int],
+    ) -> None:
+        """
+        Open an issue asking to remove a graduated cookbook from
+        pending_cookbooks, unless one is already open.
+
+        Args:
+            cookbook: Cookbook name
+            upstream_config: Upstream configuration dict
+            open_issues: Open issues with STALE_PENDING_TITLE
+        """
+        pr_number = upstream_config["pending_cookbooks"][cookbook]
+        pr_desc = self._upstream_pr_desc(upstream_config, pr_number)
+        body = (
+            f"`{cookbook}` is listed in `pending_cookbooks` for the "
+            f"`{upstream_config['prefix']}` upstream ({pr_desc}), but it "
+            f"now exists on `{self._upstream_ref(upstream_config)}`. It is "
+            "synced like any other cookbook now.\n\n"
+            f"**Action required:** remove `{cookbook}` from "
+            "`pending_cookbooks` in `line-cook.yml`. This issue closes "
+            "itself once the entry is gone."
+        )
+        self._file_pending_issue(
+            self.STALE_PENDING_TITLE, cookbook, body, open_issues
+        )
+
+    def _file_closed_pending_issue(
+        self,
+        cookbook: str,
+        upstream_config: Dict,
+        open_issues: Dict[str, int],
+    ) -> None:
+        """
+        Open an issue saying a pending cookbook's upstream PR was closed
+        without being merged, unless one is already open.
+
+        Args:
+            cookbook: Cookbook name
+            upstream_config: Upstream configuration dict
+            open_issues: Open issues with CLOSED_PENDING_TITLE
+        """
+        pr_number = upstream_config["pending_cookbooks"][cookbook]
+        pr_desc = self._upstream_pr_desc(upstream_config, pr_number)
+        body = (
+            f"`{cookbook}` is listed in `pending_cookbooks` for the "
+            f"`{upstream_config['prefix']}` upstream, but {pr_desc} was "
+            "closed without being merged. Line Cook has stopped syncing "
+            f"`{cookbook}` from it.\n\n"
+            "**Action required:** if the cookbook moved to another "
+            "upstream PR, update its PR number in `pending_cookbooks`. "
+            "If you are keeping it as a local cookbook, move it from "
+            "`pending_cookbooks` to `ignore_cookbooks`. Otherwise, remove "
+            "the cookbook and its entry. This issue closes itself once "
+            "the PR is no longer closed or the entry changes."
+        )
+        self._file_pending_issue(
+            self.CLOSED_PENDING_TITLE, cookbook, body, open_issues
+        )
+
+    def process_pending_cookbooks(self, upstream_config: Dict) -> None:
+        """
+        Handle every pending cookbook of an upstream:
+
+        - Not local: ignored, adding a cookbook is a manual step
+        - Landed on the upstream branch: close its pending PR and ask for
+          the config entry to be removed
+        - Upstream PR closed without merging: file an issue, stop syncing
+        - Otherwise: sync it from the head of its upstream PR
+
+        Also closes this upstream's pending-cookbook issues that no
+        longer apply. Expects the base branch to be checked out, and
+        leaves it checked out.
+
+        Args:
+            upstream_config: Upstream configuration dict
+        """
+        prefix = upstream_config["prefix"]
+        pending = upstream_config.get("pending_cookbooks") or {}
+        stale_issues = self._safe_open_pending_issues(self.STALE_PENDING_TITLE)
+        closed_issues = self._safe_open_pending_issues(
+            self.CLOSED_PENDING_TITLE
+        )
+
+        # Cookbooks whose upstream PR is closed, and ones whose PR state
+        # is unknown this run; their closed-PR issues stay open.
+        closed_prs: Set[str] = set()
+        unknown: Set[str] = set()
+
+        upstream_ref = self._upstream_ref(upstream_config)
+        for cookbook, pr_number in pending.items():
+            if not self._cookbook_exists_at(self.base_branch, cookbook):
+                self.logger.info(
+                    f"Pending cookbook {cookbook} isn't in "
+                    f"{self.base_branch}, ignoring it"
+                )
+                continue
+            try:
+                if self._cookbook_exists_at(upstream_ref, cookbook):
+                    self.logger.info(
+                        f"Pending cookbook {cookbook} has landed upstream"
+                    )
+                    self._close_pending_pr(cookbook, upstream_config)
+                    self._file_stale_pending_issue(
+                        cookbook, upstream_config, stale_issues
+                    )
+                    continue
+
+                state = self.upstream_pr_state(pr_number, upstream_config)
+                if state is None:
+                    unknown.add(cookbook)
+                elif state == "CLOSED":
+                    self.logger.warning(
+                        f"Upstream PR {pr_number} for pending cookbook "
+                        f"{cookbook} was closed without being merged"
+                    )
+                    closed_prs.add(cookbook)
+                    self._file_closed_pending_issue(
+                        cookbook, upstream_config, closed_issues
+                    )
+                    continue
+
+                self.sync_pending_cookbook(cookbook, pr_number, upstream_config)
+            except (RuntimeError, json.JSONDecodeError) as e:
+                # One bad pending cookbook shouldn't block the normal sync
+                unknown.add(cookbook)
+                self.logger.error(
+                    f"Failed to process pending cookbook {cookbook} for "
+                    f"{prefix}: {e}"
+                )
+
+        for cookbook, number in stale_issues.items():
+            if cookbook.startswith(f"{prefix}_") and cookbook not in pending:
+                self._close_pending_issue(
+                    number,
+                    f"`{cookbook}` is no longer in `pending_cookbooks`.",
+                )
+        for cookbook, number in closed_issues.items():
+            if (
+                cookbook.startswith(f"{prefix}_")
+                and cookbook not in closed_prs
+                and cookbook not in unknown
+            ):
+                self._close_pending_issue(
+                    number,
+                    f"`{cookbook}` is no longer pending on a closed "
+                    "upstream PR.",
+                )
+
     def detect_local_changes(self, cookbook: str) -> bool:
         """
         Detect if a cookbook has local changes.
@@ -2538,25 +3316,37 @@ Merge this PR to enable automated upstream syncing.
         return False
 
     def _process_commits_for_sync(
-        self, commits: List[str], upstream_config: Dict
-    ) -> Tuple[List[str], bool, str]:
+        self,
+        commits: List[str],
+        upstream_config: Dict,
+        graduating: Optional[Set[str]] = None,
+    ) -> Tuple[List[str], bool, str, List[str]]:
         """
         Process upstream commits, cherry-picking relevant ones.
+
+        A graduating pending cookbook is snapshotted to the first commit
+        that touches it, instead of cherry-picking that commit's changes
+        on top of the copy synced from the upstream PR.
 
         Args:
             commits: List of upstream commit SHAs to process
             upstream_config: Upstream configuration dict
+            graduating: Pending cookbooks that landed upstream after the
+                current pointer (see graduating_pending_cookbooks())
 
         Returns:
-            Tuple of (applied_commits, conflict_occurred, sync_branch)
+            Tuple of (applied_commits, conflict_occurred, sync_branch,
+            graduated_cookbooks)
         """
         prefix = upstream_config["prefix"]
         sync_branch = f"{self.pr_branch_prefix}/{prefix}_update"
         self.logger.debug(f"Checking out sync branch: {sync_branch}")
         git("checkout", "-B", sync_branch, self.base_branch)
 
-        applied = []
+        applied: List[str] = []
         conflict_occurred = False
+        graduating = set(graduating or ())
+        graduated: List[str] = []
 
         for c in commits:
             self.logger.debug(f"Processing commit: {c[:8]}")
@@ -2584,11 +3374,26 @@ Merge this PR to enable automated upstream syncing.
                 )
                 continue
 
+            # Graduation commits carry this commit's trailer, so if the
+            # cherry-pick below conflicts they must be undone: otherwise
+            # merging the PR would move the pointer past this commit's
+            # unapplied changes.
+            to_graduate = sorted(graduating & relevant_cookbooks)
+            graduated_here: List[str] = []
+            pre_graduation = git("rev-parse", "HEAD") if to_graduate else ""
+            for cookbook in to_graduate:
+                graduating.discard(cookbook)
+                if self._graduate_cookbook(cookbook, c, upstream_config):
+                    graduated_here.append(cookbook)
+            if graduated_here:
+                graduated.extend(graduated_here)
+                applied.append(c)
+
             try:
                 # Attempt cherry-pick
                 self.logger.info(f"Applying commit {c[:8]}")
                 was_applied = self.cherry_pick_with_trailer(c, upstream_config)
-                if was_applied:
+                if was_applied and c not in applied:
                     applied.append(c)
                     self.logger.debug(f"Successfully applied {c[:8]}")
                 else:
@@ -2600,6 +3405,16 @@ Merge this PR to enable automated upstream syncing.
                 # Conflict occurred - check for local changes now
                 conflict_occurred = True
                 self.logger.info(f"Conflict while applying {c[:8]}")
+
+                if graduated_here:
+                    self.logger.info(
+                        f"Undoing graduation of {', '.join(graduated_here)} "
+                        f"at {c[:8]} because of the conflict"
+                    )
+                    git("reset", "--hard", pre_graduation)
+                    applied.remove(c)
+                    for cookbook in graduated_here:
+                        graduated.remove(cookbook)
 
                 local_changes = [
                     cb
@@ -2636,7 +3451,7 @@ Merge this PR to enable automated upstream syncing.
                 )
                 break  # Stop immediately after first conflict
 
-        return applied, conflict_occurred, sync_branch
+        return applied, conflict_occurred, sync_branch, graduated
 
     def _check_for_local_changes_after_sync(
         self, upstream_config: Dict, pointer: str, prefix: str
@@ -2683,6 +3498,7 @@ Merge this PR to enable automated upstream syncing.
         upstream_config: Dict,
         trailer_key: str,
         prefix: str,
+        graduated: Optional[List[str]] = None,
     ) -> None:
         """
         Push sync branch and create/update PR.
@@ -2694,6 +3510,7 @@ Merge this PR to enable automated upstream syncing.
             upstream_config: Upstream configuration dict
             trailer_key: Trailer key for this upstream
             prefix: Upstream prefix
+            graduated: Pending cookbooks graduated in this sync
         """
         self.logger.info(
             f"Successfully applied {len(applied)} commits for {prefix}"
@@ -2722,10 +3539,10 @@ Merge this PR to enable automated upstream syncing.
             self.logger.info(
                 f"Updating existing PR #{pr['number']} for {prefix}"
             )
-            self.update_pr_body(pr["number"], applied, trailer_key)
+            self.update_pr_body(pr["number"], applied, trailer_key, graduated)
         else:
             self.logger.info(f"Creating new PR for {prefix}")
-            self.create_pr(sync_branch, applied, trailer_key)
+            self.create_pr(sync_branch, applied, trailer_key, graduated)
 
     def _sync_upstream(self, upstream_config: Dict) -> None:
         """
@@ -2747,6 +3564,9 @@ Merge this PR to enable automated upstream syncing.
         # Checkout branch before each upstream sync
         self.logger.debug(f"Checking out branch: {self.base_branch}")
         git("checkout", self.base_branch)
+
+        # Pending cookbooks get their own PRs, independent of the pointer
+        self.process_pending_cookbooks(upstream_config)
 
         pointer = (
             None
@@ -2792,10 +3612,18 @@ Merge this PR to enable automated upstream syncing.
         applied: List[str] = []
         conflict_occurred = False
         sync_branch: Optional[str] = None
+        graduated: List[str] = []
 
         if commits:
-            applied, conflict_occurred, sync_branch = (
-                self._process_commits_for_sync(commits, upstream_config)
+            graduating = (
+                self.graduating_pending_cookbooks(upstream_config, pointer)
+                if upstream_config.get("pending_cookbooks")
+                else set()
+            )
+            applied, conflict_occurred, sync_branch, graduated = (
+                self._process_commits_for_sync(
+                    commits, upstream_config, graduating
+                )
             )
 
         # Handle results based on what was applied
@@ -2810,6 +3638,7 @@ Merge this PR to enable automated upstream syncing.
                 upstream_config,
                 trailer_key,
                 prefix,
+                graduated,
             )
         else:
             self._check_for_local_changes_after_sync(

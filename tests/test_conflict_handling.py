@@ -332,6 +332,11 @@ class TestCloseResolvedConflictIssues(unittest.TestCase):
 
         # Should call run 3 times: list issues, comment, close
         self.assertEqual(mock_run.call_count, 3)
+        comment_cmd = mock_run.call_args_list[1].args[0]
+        self.assertEqual(comment_cmd[:4], ["gh", "issue", "comment", "10"])
+        self.assertEqual(comment_cmd[4], "--body")
+        close_cmd = mock_run.call_args_list[2].args[0]
+        self.assertEqual(close_cmd, ["gh", "issue", "close", "10"])
 
     @patch.object(linecook_module, "try_git")
     @patch.object(linecook_module, "git")

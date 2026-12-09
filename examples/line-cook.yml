@@ -24,6 +24,10 @@ universe_upstreams:
     repo_url: https://github.com/jaymzh/chef-fb-api-cookbooks.git
     branch: main        # Optional, defaults to 'main'
     ignore_cookbooks: []  # Optional, defaults to empty list
+    # Optional: new cookbooks that are still in an unmerged upstream PR,
+    # mapped to that PR's number. See "Pending Cookbooks" in the README.
+    # pending_cookbooks:
+    #   pd_newthing: 42
 
   # You can add more upstreams:
   # another-upstream:
@@ -43,3 +47,13 @@ universe_upstreams:
 #
 # Note that by default `fb_init` and `fb_init_sample` are ignored in the
 # primary repo.
+#
+# The most common use of `upstream_overrides` is `pending_cookbooks`: new
+# cookbooks that are still waiting in an upstream PR, mapped to that PR's
+# number. You must add the cookbook to your repo yourself; Line Cook then
+# keeps it in sync with the PR until it lands upstream. See
+# "Pending Cookbooks" in the README.
+#
+#   upstream_overrides:
+#     pending_cookbooks:
+#       fb_newthing: 1234
